@@ -1,0 +1,19 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  description: Platform services delivered from the gitops-demo repo
+  sourceRepos:
+    - https://github.com/UdayKandyanam/gitops-demo.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+    - server: https://kubernetes.default.svc
+      namespace: platform
+    - server: https://kubernetes.default.svc
+      namespace: platform-staging
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
