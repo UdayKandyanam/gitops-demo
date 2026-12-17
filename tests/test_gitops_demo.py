@@ -182,3 +182,25 @@ def test_rendered_service_account_matches_the_deployment():
     assert account["kind"] == "ServiceAccount"
     assert account["automountServiceAccountToken"] is False
     assert deployment["spec"]["template"]["spec"]["serviceAccountName"] == account["metadata"]["name"]
+
+
+def test_rendered_network_policy_limits_ingress_to_the_api_port():
+    values = merged_values("values-prod.yaml")
+    policy = render("networkpolicy.yaml", values)
+    deployment = render("deployment.yaml", values)
+    assert policy["kind"] == "NetworkPolicy"
+    assert policy["spec"]["podSelector"]["matchLabels"] == deployment["spec"]["selector"]["matchLabels"]
+    assert set(policy["spec"]["policyTypes"]) == {"Ingress", "Egress"}
+    ingress = policy["spec"]["ingress"]
+    assert len(ingress) == 1
+    assert ingress[0]["from"] == [{"podSelector": {}}]
+    assert ingress[0]["ports"] == [{"protocol": "TCP", "port": 8080}]
+
+
+def test_rendered_network_policy_allows_dns_egress_only():
+    values = merged_values("values-prod.yaml")
+    policy = render("networkpolicy.yaml", values)
+    egress = policy["spec"]["egress"]
+    assert len(egress) == 1
+    ports = egress[0]["ports"]
+    assert {(p["protocol"], p["port"]) for p in ports} == {("UDP", 53), ("TCP", 53)}
