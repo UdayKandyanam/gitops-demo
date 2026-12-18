@@ -4,7 +4,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-CHART = ROOT / "charts/platform-api"
+CHARTS = {
+    "platform-api": ROOT / "charts/platform-api",
+    "checkout-api": ROOT / "charts/checkout-api",
+}
 REPO_URL = "https://github.com/UdayKandyanam/gitops-demo.git"
 
 
@@ -16,9 +19,9 @@ def applications():
     return [yaml.safe_load(p.read_text()) for p in sorted((ROOT / "apps").glob("*.yaml"))]
 
 
-def merged_values(env_file):
-    values = load("charts/platform-api/values.yaml")
-    override = load(f"charts/platform-api/{env_file}")
+def merged_values(env_file, chart="platform-api"):
+    values = load(f"charts/{chart}/values.yaml")
+    override = load(f"charts/{chart}/{env_file}")
 
     def merge(base, extra):
         for key, value in extra.items():
@@ -31,15 +34,19 @@ def merged_values(env_file):
     return merge(values, override)
 
 
-def render(template, values):
+def base_values(chart):
+    return load(f"charts/{chart}/values.yaml")
+
+
+def render(template, values, chart="platform-api", release="platform-api"):
     """Substitute the plain value references these templates use.
 
     This is not Helm. It covers the references in this chart so the
     rendered YAML can be parsed and checked. Anything left over after
     substitution fails the test instead of passing silently.
     """
-    text = (CHART / "templates" / template).read_text()
-    text = text.replace("{{ .Release.Name }}", "platform-api")
+    text = (CHARTS[chart] / "templates" / template).read_text()
+    text = text.replace("{{ .Release.Name }}", release)
 
     def lookup(match):
         node = values
@@ -63,7 +70,11 @@ def test_root_app_points_at_the_apps_directory():
 
 def test_every_app_file_is_an_application_in_the_platform_project():
     apps = applications()
-    assert {a["metadata"]["name"] for a in apps} == {"platform-api", "platform-api-staging"}
+    assert {a["metadata"]["name"] for a in apps} == {
+        "platform-api",
+        "platform-api-staging",
+        "checkout-api",
+    }
     for app in apps:
         assert app["apiVersion"] == "argoproj.io/v1alpha1"
         assert app["kind"] == "Application"
@@ -79,7 +90,7 @@ def test_apps_point_at_the_chart_and_existing_value_files():
         assert source["targetRevision"] == "main"
         chart_dir = ROOT / source["path"]
         assert (chart_dir / "Chart.yaml").is_file()
-        for value_file in source["helm"]["valueFiles"]:
+        for value_file in source.get("helm", {}).get("valueFiles", []):
             assert (chart_dir / value_file).is_file(), value_file
 
 
@@ -106,11 +117,12 @@ def test_project_only_allows_namespace_as_a_cluster_resource():
 
 
 def test_chart_metadata_is_well_formed():
-    chart = load("charts/platform-api/Chart.yaml")
-    assert chart["apiVersion"] == "v2"
-    assert chart["name"] == "platform-api"
-    assert re.fullmatch(r"\d+\.\d+\.\d+", chart["version"])
-    assert re.fullmatch(r"\d+\.\d+\.\d+", chart["appVersion"])
+    for chart_name in ("platform-api", "checkout-api"):
+        chart = load(f"charts/{chart_name}/Chart.yaml")
+        assert chart["apiVersion"] == "v2"
+        assert chart["name"] == chart_name
+        assert re.fullmatch(r"\d+\.\d+\.\d+", chart["version"])
+        assert re.fullmatch(r"\d+\.\d+\.\d+", chart["appVersion"])
 
 
 def test_image_tag_is_pinned_in_every_environment():
@@ -118,6 +130,9 @@ def test_image_tag_is_pinned_in_every_environment():
         values = merged_values(env)
         assert values["image"]["repository"]
         assert values["image"]["tag"] not in ("", "latest")
+    checkout = base_values("checkout-api")
+    assert checkout["image"]["repository"]
+    assert checkout["image"]["tag"] not in ("", "latest")
 
 
 def test_prod_runs_more_replicas_and_bigger_resources_than_staging():
@@ -200,6 +215,72 @@ def test_rendered_network_policy_limits_ingress_to_the_api_port():
 def test_rendered_network_policy_allows_dns_egress_only():
     values = merged_values("values-prod.yaml")
     policy = render("networkpolicy.yaml", values)
+    egress = policy["spec"]["egress"]
+    assert len(egress) == 1
+    ports = egress[0]["ports"]
+    assert {(p["protocol"], p["port"]) for p in ports} == {("UDP", 53), ("TCP", 53)}
+
+
+def test_checkout_api_app_installs_its_chart_in_its_own_namespace():
+    apps = {a["metadata"]["name"]: a for a in applications()}
+    app = apps["checkout-api"]
+    assert app["spec"]["source"]["path"] == "charts/checkout-api"
+    assert app["spec"]["source"]["helm"]["releaseName"] == "checkout-api"
+    assert "valueFiles" not in app["spec"]["source"]["helm"]
+    assert app["spec"]["destination"]["namespace"] == "checkout"
+
+
+def test_rendered_checkout_deployment_probes_root_and_mounts_no_secret():
+    values = base_values("checkout-api")
+    deployment = render("deployment.yaml", values, chart="checkout-api", release="checkout-api")
+    assert deployment["kind"] == "Deployment"
+    assert deployment["spec"]["replicas"] == 1
+    selector = deployment["spec"]["selector"]["matchLabels"]
+    pod_labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert selector == pod_labels
+    pod_spec = deployment["spec"]["template"]["spec"]
+    assert pod_spec["automountServiceAccountToken"] is False
+    assert pod_spec["securityContext"]["runAsNonRoot"] is True
+    container = pod_spec["containers"][0]
+    assert container["image"].endswith(":0.1.0")
+    for probe in ("readinessProbe", "livenessProbe"):
+        assert container[probe]["httpGet"] == {"path": "/", "port": "http"}
+    assert "args" not in container
+    assert "volumeMounts" not in container
+    assert "volumes" not in pod_spec
+    security = container["securityContext"]
+    assert security["allowPrivilegeEscalation"] is False
+    assert security["readOnlyRootFilesystem"] is True
+    assert security["capabilities"]["drop"] == ["ALL"]
+    assert container["resources"]["requests"]["cpu"] == "50m"
+
+
+def test_rendered_checkout_service_and_account_match_the_deployment():
+    values = base_values("checkout-api")
+    service = render("service.yaml", values, chart="checkout-api", release="checkout-api")
+    deployment = render("deployment.yaml", values, chart="checkout-api", release="checkout-api")
+    account = render("serviceaccount.yaml", values, chart="checkout-api", release="checkout-api")
+    assert service["spec"]["selector"] == deployment["spec"]["selector"]["matchLabels"]
+    port = service["spec"]["ports"][0]
+    container_port = deployment["spec"]["template"]["spec"]["containers"][0]["ports"][0]
+    assert port["targetPort"] == container_port["name"] == "http"
+    assert container_port["containerPort"] == 8080
+    assert account["kind"] == "ServiceAccount"
+    assert account["automountServiceAccountToken"] is False
+    assert deployment["spec"]["template"]["spec"]["serviceAccountName"] == account["metadata"]["name"]
+
+
+def test_rendered_checkout_network_policy_limits_ingress_and_egress():
+    values = base_values("checkout-api")
+    policy = render("networkpolicy.yaml", values, chart="checkout-api", release="checkout-api")
+    deployment = render("deployment.yaml", values, chart="checkout-api", release="checkout-api")
+    assert policy["kind"] == "NetworkPolicy"
+    assert policy["spec"]["podSelector"]["matchLabels"] == deployment["spec"]["selector"]["matchLabels"]
+    assert set(policy["spec"]["policyTypes"]) == {"Ingress", "Egress"}
+    ingress = policy["spec"]["ingress"]
+    assert len(ingress) == 1
+    assert ingress[0]["from"] == [{"podSelector": {}}]
+    assert ingress[0]["ports"] == [{"protocol": "TCP", "port": 8080}]
     egress = policy["spec"]["egress"]
     assert len(egress) == 1
     ports = egress[0]["ports"]

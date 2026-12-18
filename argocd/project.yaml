@@ -14,6 +14,8 @@ spec:
       namespace: platform
     - server: https://kubernetes.default.svc
       namespace: platform-staging
+    - server: https://kubernetes.default.svc
+      namespace: checkout
   clusterResourceWhitelist:
     - group: ""
       kind: Namespace

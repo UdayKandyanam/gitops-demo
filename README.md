@@ -8,11 +8,13 @@ Everything here is invented. The namespaces, the image name, and the resource nu
 
 ## Layout
 
-- `argocd/project.yaml` an AppProject named `platform`. It limits this repo to one source repository, three destination namespaces (`argocd`, `platform`, `platform-staging`), and one cluster scoped resource kind, Namespace, which is what `CreateNamespace=true` needs.
-- `argocd/root-app.yaml` the root Application. It points at `apps/` in this repo, so adding an environment means adding one file there and letting the root app pick it up.
+- `argocd/project.yaml` an AppProject named `platform`. It limits this repo to one source repository, four destination namespaces (`argocd`, `platform`, `platform-staging`, `checkout`), and one cluster scoped resource kind, Namespace, which is what `CreateNamespace=true` needs.
+- `argocd/root-app.yaml` the root Application. It points at `apps/` in this repo, so adding a service means adding one file there and letting the root app pick it up.
 - `apps/platform-api.yaml` the production Application. It installs `charts/platform-api` into the `platform` namespace with `values-prod.yaml`, two replicas and larger resource requests.
 - `apps/platform-api-staging.yaml` the same chart into `platform-staging` with `values-staging.yaml`, one replica and smaller requests.
+- `apps/checkout-api.yaml` the second service. It installs `charts/checkout-api` into the `checkout` namespace, one replica. The chart wraps the checkout-api sample service from [slo-lab](https://github.com/UdayKandyanam/slo-lab), the one whose `http_requests_total` counter carries the 99.9 percent SLO there.
 - `charts/platform-api/` the Helm chart: a Deployment, a Service, a ServiceAccount, and a NetworkPolicy. The container runs as a non root user with a read only root filesystem, all capabilities dropped, and readiness and liveness probes on the `/health` endpoint platform-api already serves. The NetworkPolicy only lets pods in the same namespace reach the container on port 8080, and only lets the pods out for DNS.
+- `charts/checkout-api/` the same shape for the second service: a Deployment, a Service, a ServiceAccount, and a NetworkPolicy, with the same hardening and the same network rules. The differences are the ones the service itself dictates: the probes hit `/`, which is the endpoint checkout-api answers on (I checked it live against the slo-lab server, it returns `{"service": "checkout-api", "status": "ok"}`), and there is no Secret mount, since the service reads no keys.
 - `tests/` structural checks that need no cluster. See below.
 
 Both Applications sync on their own with prune and self heal on, so a resource deleted from Git is deleted from the cluster and a hand edit in the cluster is reverted. Both carry the Argo CD resources finalizer, so deleting an Application cleans up what it created.
@@ -37,7 +39,7 @@ The chart never creates the Secret and no key material lives in this repo. Rotat
 
 ## Running it
 
-You need a cluster with Argo CD installed, and a platform-api image your cluster can pull. I have not published an image for platform-api, so build one from that repo, push it to your registry, and set `image.repository` in `charts/platform-api/values.yaml` to match.
+You need a cluster with Argo CD installed, and images your cluster can pull for both services. I have not published an image for either one, so build platform-api from that repo and checkout-api from the `app/` folder in slo-lab, push both to your registry, and set `image.repository` in each chart's `values.yaml` to match.
 
 Then bootstrap the two objects Argo CD cannot create for itself:
 
@@ -46,7 +48,7 @@ kubectl apply -f argocd/project.yaml
 kubectl apply -f argocd/root-app.yaml
 ```
 
-The root Application creates the staging and production Applications, and those create their namespaces and workloads. Create the `platform-api-keys` Secret in each namespace as shown above, or the pods wait on the missing volume.
+The root Application creates the staging, production, and checkout Applications, and those create their namespaces and workloads. Create the `platform-api-keys` Secret in the `platform` and `platform-staging` namespaces as shown above, or the platform-api pods wait on the missing volume. checkout-api reads no keys, so it needs no Secret.
 
 ## Tests
 
@@ -57,25 +59,24 @@ python3 -m venv .venv
 ```
 
 ```text
-................                                                           [100%]
-16 passed in 0.19s
+....................                                                           [100%]
+20 passed in 0.22s
 ```
 
-The tests parse every manifest and cross-check the wiring: the root app points at a folder that exists, every Application uses the `platform` project and a value file that exists in the chart, every destination namespace is allowed by the project, sync is automated with prune and self heal, and the image tag is pinned in both environments. For the chart, the tests substitute the plain value references the templates use, parse the result as YAML, and check that selectors match pod labels, the Service routes to the container port, the probes hit `/health`, the keys path in the container args sits under the Secret mount, the pod runs non root with a read only filesystem, and the NetworkPolicy selects the same pods, allows ingress only from the same namespace on port 8080, and allows egress only for DNS on port 53.
+The tests parse every manifest and cross-check the wiring: the root app points at a folder that exists, every Application uses the `platform` project and a value file that exists in the chart, every destination namespace is allowed by the project, sync is automated with prune and self heal, and the image tag is pinned in every environment. For each chart, the tests substitute the plain value references the templates use, parse the result as YAML, and check that selectors match pod labels, the Service routes to the container port, the probes hit the endpoint the service answers on, the pod runs non root with a read only filesystem, and the NetworkPolicy selects the same pods, allows ingress only from the same namespace on port 8080, and allows egress only for DNS on port 53. For platform-api they also check the keys path in the container args sits under the Secret mount; for checkout-api they check there is no Secret mount at all, since the service reads no keys.
 
 That substitution is not Helm, and I do not pretend otherwise. It covers the references these templates use and fails if any template syntax is left over, which catches the wiring mistakes I care about here. It does not prove Argo CD accepts the Applications or that the chart renders under a real Helm.
 
 ## Limits
 
 - No live cluster was involved in building this. There is no Argo CD and no Kubernetes in my build environment, so nothing here has synced against a real cluster. The manifests follow the documented Argo CD and Helm shapes and the tests check them structurally, and that is the honest extent of the verification.
-- One service, two environments, one cluster. A real estate adds per cluster roots, image update automation, and sync windows, and each of those earns its place only when the simpler version starts to hurt.
+- Two services, one cluster. platform-api runs in two environments and checkout-api in one, and both share the same project and root app. A real estate adds per cluster roots, image update automation, and sync windows, and each of those earns its place only when the simpler version starts to hurt.
 - platform-api keeps its state in memory, so two production replicas do not share namespaces or deployments between them. The replica count shows the values mechanism, and a real deployment of that API needs its Kubernetes backend first.
 - No ingress, no TLS. The Service is cluster internal on purpose, since exposing the API is a separate decision with its own review.
 
 ## Roadmap
 
 1. An image update path: a workflow that opens a pull request bumping the staging tag when a new platform-api image is published, so promotion stays a reviewed diff.
-2. A second service in `apps/` so the root app manages more than one workload and the app of apps shape earns its keep.
 
 ## License
 
