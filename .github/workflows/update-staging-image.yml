@@ -1,0 +1,42 @@
+name: Update staging image
+
+on:
+  repository_dispatch:
+    types: [platform-api-image]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "New platform-api image tag, for example 0.2.0"
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Bump staging tag
+        id: bump
+        run: |
+          TAG="${{ github.event.client_payload.tag || inputs.tag }}"
+          python3 scripts/bump-staging-tag.py charts/platform-api/values-staging.yaml "$TAG" >> "$GITHUB_OUTPUT"
+      - name: Open pull request
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+        run: |
+          BRANCH="staging-image-${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add charts/platform-api/values-staging.yaml
+          git commit -m "Bump platform-api staging image to ${TAG}"
+          git push -u origin "$BRANCH"
+          gh pr create --title "Bump platform-api staging image to ${TAG}" --body "New platform-api image ${TAG} published. This bumps the staging tag only; promoting it to production is a separate pull request against values-prod.yaml."
