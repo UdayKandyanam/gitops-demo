@@ -15,6 +15,8 @@ Everything here is invented. The namespaces, the image name, and the resource nu
 - `apps/checkout-api.yaml` the second service. It installs `charts/checkout-api` into the `checkout` namespace, one replica. The chart wraps the checkout-api sample service from [slo-lab](https://github.com/UdayKandyanam/slo-lab), the one whose `http_requests_total` counter carries the 99.9 percent SLO there.
 - `charts/platform-api/` the Helm chart: a Deployment, a Service, a ServiceAccount, and a NetworkPolicy. The container runs as a non root user with a read only root filesystem, all capabilities dropped, and readiness and liveness probes on the `/health` endpoint platform-api already serves. The NetworkPolicy only lets pods in the same namespace reach the container on port 8080, and only lets the pods out for DNS.
 - `charts/checkout-api/` the same shape for the second service: a Deployment, a Service, a ServiceAccount, and a NetworkPolicy, with the same hardening and the same network rules. The differences are the ones the service itself dictates: the probes hit `/`, which is the endpoint checkout-api answers on (I checked it live against the slo-lab server, it returns `{"service": "checkout-api", "status": "ok"}`), and there is no Secret mount, since the service reads no keys.
+- `scripts/bump-staging-tag.py` the small script the image update workflow runs. It rewrites only the image tag line in `values-staging.yaml`, refuses a tag that is not a plain version, and reports whether anything changed.
+- `.github/workflows/update-staging-image.yml` the workflow that opens the staging image pull request. See below.
 - `tests/` structural checks that need no cluster. See below.
 
 Both Applications sync on their own with prune and self heal on, so a resource deleted from Git is deleted from the cluster and a hand edit in the cluster is reverted. Both carry the Argo CD resources finalizer, so deleting an Application cleans up what it created.
@@ -24,6 +26,20 @@ Both Applications sync on their own with prune and self heal on, so a resource d
 Staging and production run the same chart. The only differences live in `values-staging.yaml` and `values-prod.yaml`: replica count, resource requests and limits, and the image tag. Promoting a release means changing the tag in `values-prod.yaml` in a pull request. The diff is the review, the merge is the deploy, and reverting the commit is the rollback.
 
 The image tag is pinned in both values files. Nothing here tracks `latest`, because a tag that moves on its own makes the state in Git a guess.
+
+## Image updates
+
+When a new platform-api image is published, its release pipeline sends a `repository_dispatch` event of type `platform-api-image` with the tag in the payload, or I run the workflow by hand with the tag as an input. The workflow runs `scripts/bump-staging-tag.py`, which rewrites only the tag line in `values-staging.yaml`, then opens a pull request from a `staging-image-<tag>` branch. If the tag is already the staging tag, no pull request opens. Merging the pull request is the deploy to staging, and promoting that tag to production is a separate pull request against `values-prod.yaml`.
+
+I trigger this from a dispatch event rather than polling a registry, because there is no registry watcher in this repo and a push from the publisher is the honest signal that a new image exists. The workflow never writes to the production values file and never merges anything itself.
+
+```sh
+python3 scripts/bump-staging-tag.py charts/platform-api/values-staging.yaml 0.2.0
+```
+
+```text
+changed=true
+```
 
 ## Secrets stay out of Git
 
@@ -59,24 +75,20 @@ python3 -m venv .venv
 ```
 
 ```text
-....................                                                           [100%]
-20 passed in 0.22s
+..........................                                                           [100%]
+26 passed in 0.29s
 ```
 
-The tests parse every manifest and cross-check the wiring: the root app points at a folder that exists, every Application uses the `platform` project and a value file that exists in the chart, every destination namespace is allowed by the project, sync is automated with prune and self heal, and the image tag is pinned in every environment. For each chart, the tests substitute the plain value references the templates use, parse the result as YAML, and check that selectors match pod labels, the Service routes to the container port, the probes hit the endpoint the service answers on, the pod runs non root with a read only filesystem, and the NetworkPolicy selects the same pods, allows ingress only from the same namespace on port 8080, and allows egress only for DNS on port 53. For platform-api they also check the keys path in the container args sits under the Secret mount; for checkout-api they check there is no Secret mount at all, since the service reads no keys.
+The tests parse every manifest and cross-check the wiring: the root app points at a folder that exists, every Application uses the `platform` project and a value file that exists in the chart, every destination namespace is allowed by the project, sync is automated with prune and self heal, and the image tag is pinned in every environment. For each chart, the tests substitute the plain value references the templates use, parse the result as YAML, and check that selectors match pod labels, the Service routes to the container port, the probes hit the endpoint the service answers on, the pod runs non root with a read only filesystem, and the NetworkPolicy selects the same pods, allows ingress only from the same namespace on port 8080, and allows egress only for DNS on port 53. For platform-api they also check the keys path in the container args sits under the Secret mount; for checkout-api they check there is no Secret mount at all, since the service reads no keys. The bump script has its own tests, run against a copied values file: the tag changes and nothing else moves, the same tag changes nothing, and a tag that is not a plain version is refused. One structural test reads the image update workflow and checks it triggers on the dispatch event, bumps staging only, and opens the pull request only when the tag changed.
 
 That substitution is not Helm, and I do not pretend otherwise. It covers the references these templates use and fails if any template syntax is left over, which catches the wiring mistakes I care about here. It does not prove Argo CD accepts the Applications or that the chart renders under a real Helm.
 
 ## Limits
 
 - No live cluster was involved in building this. There is no Argo CD and no Kubernetes in my build environment, so nothing here has synced against a real cluster. The manifests follow the documented Argo CD and Helm shapes and the tests check them structurally, and that is the honest extent of the verification.
-- Two services, one cluster. platform-api runs in two environments and checkout-api in one, and both share the same project and root app. A real estate adds per cluster roots, image update automation, and sync windows, and each of those earns its place only when the simpler version starts to hurt.
+- Two services, one cluster. platform-api runs in two environments and checkout-api in one, and both share the same project and root app. A real estate adds per cluster roots and sync windows, and each of those earns its place only when the simpler version starts to hurt.
 - platform-api keeps its state in memory, so two production replicas do not share namespaces or deployments between them. The replica count shows the values mechanism, and a real deployment of that API needs its Kubernetes backend first.
 - No ingress, no TLS. The Service is cluster internal on purpose, since exposing the API is a separate decision with its own review.
-
-## Roadmap
-
-1. An image update path: a workflow that opens a pull request bumping the staging tag when a new platform-api image is published, so promotion stays a reviewed diff.
 
 ## License
 

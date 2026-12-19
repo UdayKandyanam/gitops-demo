@@ -270,6 +270,24 @@ def test_rendered_checkout_service_and_account_match_the_deployment():
     assert deployment["spec"]["template"]["spec"]["serviceAccountName"] == account["metadata"]["name"]
 
 
+def test_image_update_workflow_opens_a_pr_for_staging_only():
+    workflow = load(".github/workflows/update-staging-image.yml")
+    assert "repository_dispatch" in workflow[True]
+    assert workflow[True]["repository_dispatch"]["types"] == ["platform-api-image"]
+    assert workflow[True]["workflow_dispatch"]["inputs"]["tag"]["required"] is True
+    assert workflow["permissions"] == {"contents": "write", "pull-requests": "write"}
+    steps = workflow["jobs"]["bump"]["steps"]
+    bump = next(s for s in steps if s.get("name") == "Bump staging tag")
+    assert "scripts/bump-staging-tag.py" in bump["run"]
+    assert "charts/platform-api/values-staging.yaml" in bump["run"]
+    assert "values-prod.yaml" not in bump["run"]
+    pr = next(s for s in steps if s.get("name") == "Open pull request")
+    assert pr["if"] == "steps.bump.outputs.changed == 'true'"
+    assert "gh pr create" in pr["run"]
+    assert "values-prod.yaml" in pr["run"]
+    assert "staging-image-" in pr["run"]
+
+
 def test_rendered_checkout_network_policy_limits_ingress_and_egress():
     values = base_values("checkout-api")
     policy = render("networkpolicy.yaml", values, chart="checkout-api", release="checkout-api")
